@@ -355,7 +355,7 @@ app.post("/license/switch-device", (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
   ensureDataFile();
   console.log(`✅ License server running on port ${PORT}`);
 });
