@@ -9,7 +9,7 @@ const crypto = require("crypto");
 const app = express();
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 const PORT = process.env.PORT || 3000;
 
@@ -27,6 +27,7 @@ function ensureDataFile() {
       JSON.stringify(
         {
           licenses: {},
+          appointments: [],
         },
         null,
         2
@@ -46,14 +47,20 @@ function ensureDataFile() {
 
     if (!parsed.licenses || typeof parsed.licenses !== "object") {
       parsed.licenses = {};
-      fs.writeFileSync(DATA_FILE, JSON.stringify(parsed, null, 2), "utf8");
     }
+
+    if (!Array.isArray(parsed.appointments)) {
+      parsed.appointments = [];
+    }
+
+    fs.writeFileSync(DATA_FILE, JSON.stringify(parsed, null, 2), "utf8");
   } catch {
     fs.writeFileSync(
       DATA_FILE,
       JSON.stringify(
         {
           licenses: {},
+          appointments: [],
         },
         null,
         2
@@ -72,11 +79,24 @@ function readDb() {
     db.licenses = {};
   }
 
+  if (!Array.isArray(db.appointments)) {
+    db.appointments = [];
+  }
+
   return db;
 }
 
 function writeDb(db) {
   ensureDataFile();
+
+  if (!db.licenses || typeof db.licenses !== "object") {
+    db.licenses = {};
+  }
+
+  if (!Array.isArray(db.appointments)) {
+    db.appointments = [];
+  }
+
   fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2), "utf8");
 }
 
@@ -93,19 +113,56 @@ function generateLicense() {
   );
 }
 
+function makeAppointmentId() {
+  return `apt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function toNumber(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeAppointment(input = {}) {
+  return {
+    id: String(input.id || makeAppointmentId()).trim(),
+    date: String(input.date || "").trim(),
+    start: String(input.start || "").trim(),
+    end: String(input.end || "").trim(),
+    status: String(input.status || "scheduled").trim(),
+    client_id: input.client_id ?? null,
+    client_name: String(input.client_name || "").trim(),
+    service_id: input.service_id ?? null,
+    service_name: String(input.service_name || "").trim(),
+    services_json: String(input.services_json || "").trim(),
+    price: toNumber(input.price, 0),
+    duration_min: toNumber(input.duration_min, 0),
+    pause_min: toNumber(input.pause_min, 0),
+    notes: String(input.notes || "").trim(),
+    series_id: input.series_id ?? null,
+    professional_id: input.professional_id ?? null,
+    professional_name: String(input.professional_name || "").trim(),
+    created_at: String(input.created_at || new Date().toISOString()).trim(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
 app.get("/", (req, res) => {
+  const db = readDb();
   res.json({
-    app: "BarberPro License API",
+    app: "BarberPro API",
     status: "online",
-    mode: "lifetime_license",
+    mode: "license_and_agenda",
+    appointments_count: db.appointments.length,
     timestamp: new Date().toISOString(),
   });
 });
 
 app.get("/health", (req, res) => {
+  const db = readDb();
   res.json({
     ok: true,
     uptime: process.uptime(),
+    appointments_count: db.appointments.length,
     timestamp: new Date().toISOString(),
   });
 });
@@ -116,6 +173,10 @@ app.get("/ping", (req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+/* =========================
+   LICENSE
+========================= */
 
 app.get("/premium/:email", (req, res) => {
   try {
@@ -355,7 +416,136 @@ app.post("/license/switch-device", (req, res) => {
   }
 });
 
+/* =========================
+   AGENDA ONLINE
+========================= */
+
+app.get("/agenda/appointments", (req, res) => {
+  try {
+    const db = readDb();
+    let rows = Array.isArray(db.appointments) ? [...db.appointments] : [];
+
+    const date = String(req.query.date || "").trim();
+    if (date) {
+      rows = rows.filter((a) => String(a.date || "").trim() === date);
+    }
+
+    rows.sort((a, b) => {
+      const da = `${a.date || ""} ${a.start || ""}`;
+      const dbb = `${b.date || ""} ${b.start || ""}`;
+      return da.localeCompare(dbb);
+    });
+
+    return res.json({
+      ok: true,
+      items: rows,
+      count: rows.length,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      error: "erro ao listar agenda",
+      details: error.message,
+    });
+  }
+});
+
+app.post("/agenda/appointments", (req, res) => {
+  try {
+    const payload = normalizeAppointment(req.body || {});
+
+    if (!payload.date || !payload.start) {
+      return res.status(400).json({
+        ok: false,
+        error: "date e start são obrigatórios",
+      });
+    }
+
+    const db = readDb();
+    db.appointments.push(payload);
+    writeDb(db);
+
+    return res.json({
+      ok: true,
+      item: payload,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      error: "erro ao criar agendamento",
+      details: error.message,
+    });
+  }
+});
+
+app.put("/agenda/appointments/:id", (req, res) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    const db = readDb();
+    const idx = db.appointments.findIndex((a) => String(a.id) === id);
+
+    if (idx < 0) {
+      return res.status(404).json({
+        ok: false,
+        error: "agendamento não encontrado",
+      });
+    }
+
+    const merged = {
+      ...db.appointments[idx],
+      ...(req.body || {}),
+      id: db.appointments[idx].id,
+      updated_at: new Date().toISOString(),
+    };
+
+    db.appointments[idx] = normalizeAppointment(merged);
+    writeDb(db);
+
+    return res.json({
+      ok: true,
+      item: db.appointments[idx],
+    });
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      error: "erro ao atualizar agendamento",
+      details: error.message,
+    });
+  }
+});
+
+app.delete("/agenda/appointments/:id", (req, res) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    const db = readDb();
+    const before = db.appointments.length;
+
+    db.appointments = db.appointments.filter((a) => String(a.id) !== id);
+
+    if (db.appointments.length === before) {
+      return res.status(404).json({
+        ok: false,
+        error: "agendamento não encontrado",
+      });
+    }
+
+    writeDb(db);
+
+    return res.json({
+      ok: true,
+      deleted: true,
+      id,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      error: "erro ao excluir agendamento",
+      details: error.message,
+    });
+  }
+});
+
 app.listen(PORT, "0.0.0.0", () => {
   ensureDataFile();
-  console.log(`✅ License server running on port ${PORT}`);
+  console.log(`✅ BarberPro API running on port ${PORT}`);
 });
